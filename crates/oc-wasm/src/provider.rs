@@ -46,10 +46,50 @@ impl Default for ProviderConfig {
 }
 
 /// A single message in a chat completion request.
+/// Supports the full OpenAI format including tool_calls and tool role.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRequestMessage {
     pub role: String,
-    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<crate::tools::ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ChatRequestMessage {
+    pub fn text(role: &str, content: &str) -> Self {
+        Self {
+            role: role.to_owned(),
+            content: Some(content.to_owned()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn assistant_with_tools(tool_calls: Vec<crate::tools::ToolCall>, content: Option<String>) -> Self {
+        Self {
+            role: "assistant".to_owned(),
+            content,
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn tool_result(tool_call_id: &str, content: &str) -> Self {
+        Self {
+            role: "tool".to_owned(),
+            content: Some(content.to_owned()),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.to_owned()),
+            name: None,
+        }
+    }
 }
 
 /// A chat completion request body (OpenAI-compatible).
@@ -58,6 +98,8 @@ pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatRequestMessage>,
     pub stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<crate::tools::ToolDefinition>>,
 }
 
 /// A streamed chunk from the provider.
@@ -69,6 +111,8 @@ pub enum StreamChunk {
     Done,
     /// An error occurred.
     Error(String),
+    /// The LLM wants to call one or more tools.
+    ToolCalls(Vec<crate::tools::ToolCall>),
 }
 
 /// The provider trait. Implementations handle the actual LLM API call.
@@ -84,6 +128,7 @@ pub trait Provider {
     async fn chat(
         &self,
         messages: &[ChatRequestMessage],
+        tools: Option<&[crate::tools::ToolDefinition]>,
         on_chunk: &dyn Fn(StreamChunk),
     ) -> Result<(), String>;
 }
@@ -100,13 +145,15 @@ impl Provider for EchoProvider {
     async fn chat(
         &self,
         messages: &[ChatRequestMessage],
+        _tools: Option<&[crate::tools::ToolDefinition]>,
         on_chunk: &dyn Fn(StreamChunk),
     ) -> Result<(), String> {
         let last_user = messages
             .iter()
             .rev()
             .find(|m| m.role == "user")
-            .map_or("", |m| m.content.as_str());
+            .and_then(|m| m.content.as_deref())
+            .unwrap_or("");
         let reply = format!("You said: {last_user}");
         // Simulate streaming by emitting word-by-word.
         for word in reply.split_inclusive(' ') {
@@ -141,6 +188,7 @@ impl Provider for FetchProvider {
     async fn chat(
         &self,
         messages: &[ChatRequestMessage],
+        tools: Option<&[crate::tools::ToolDefinition]>,
         on_chunk: &dyn Fn(StreamChunk),
     ) -> Result<(), String> {
         let url = format!(
@@ -152,6 +200,7 @@ impl Provider for FetchProvider {
             model: self.config.model.clone(),
             messages: messages.to_vec(),
             stream: true,
+            tools: tools.map(|t| t.to_vec()),
         };
         let body_json =
             serde_json::to_string(&body).map_err(|e| format!("serialize request: {e}"))?;
@@ -205,6 +254,12 @@ impl Provider for FetchProvider {
         let decoder =
             web_sys::TextDecoder::new().map_err(|e| format!("TextDecoder: {e:?}"))?;
 
+        // Accumulate streamed tool calls by index.
+        let mut tool_calls_acc: std::collections::HashMap<
+            usize,
+            (String, String, String),
+        > = std::collections::HashMap::new();
+
         loop {
             let result = JsFuture::from(reader.read()).await;
             let result = match result {
@@ -239,22 +294,91 @@ impl Provider for FetchProvider {
                 if let Some(data) = frame.strip_prefix("data: ") {
                     let data = data.trim();
                     if data == "[DONE]" {
+                        // Emit any accumulated tool calls before Done.
+                        if !tool_calls_acc.is_empty() {
+                            let mut calls: Vec<_> = tool_calls_acc.into_iter().collect();
+                            calls.sort_by_key(|(idx, _)| *idx);
+                            let tool_calls: Vec<crate::tools::ToolCall> = calls
+                                .into_iter()
+                                .map(|(_, (id, name, args))| crate::tools::ToolCall {
+                                    id,
+                                    kind: "function".to_owned(),
+                                    function: crate::tools::ToolCallFunction { name, arguments: args },
+                                })
+                                .collect();
+                            on_chunk(StreamChunk::ToolCalls(tool_calls));
+                        }
                         on_chunk(StreamChunk::Done);
                         return Ok(());
                     }
                     if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
-                        if let Some(delta) = json
-                            .get("choices")
-                            .and_then(|c| c.get(0))
-                            .and_then(|c| c.get("delta"))
+                        let choice = json.get("choices").and_then(|c| c.get(0));
+                        let delta = choice.and_then(|c| c.get("delta"));
+
+                        // Text content delta.
+                        if let Some(content) = delta
                             .and_then(|d| d.get("content"))
                             .and_then(|c| c.as_str())
                         {
-                            on_chunk(StreamChunk::Delta(delta.to_owned()));
+                            on_chunk(StreamChunk::Delta(content.to_owned()));
+                        }
+
+                        // Tool call deltas (streamed incrementally by index).
+                        if let Some(tool_calls) = delta
+                            .and_then(|d| d.get("tool_calls"))
+                            .and_then(|t| t.as_array())
+                        {
+                            for tc in tool_calls {
+                                let index = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let entry = tool_calls_acc.entry(index).or_default();
+                                if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                                    entry.0 = id.to_owned();
+                                }
+                                if let Some(func) = tc.get("function") {
+                                    if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                                        entry.1 = name.to_owned();
+                                    }
+                                    if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                                        entry.2.push_str(args);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Check finish_reason — if "tool_calls", emit accumulated calls.
+                        if let Some(finish) = choice.and_then(|c| c.get("finish_reason")).and_then(|f| f.as_str()) {
+                            if finish == "tool_calls" && !tool_calls_acc.is_empty() {
+                                let mut calls: Vec<_> = tool_calls_acc.drain().collect();
+                                calls.sort_by_key(|(idx, _)| *idx);
+                                let tool_calls: Vec<crate::tools::ToolCall> = calls
+                                    .into_iter()
+                                    .map(|(_, (id, name, args))| crate::tools::ToolCall {
+                                        id,
+                                        kind: "function".to_owned(),
+                                        function: crate::tools::ToolCallFunction { name, arguments: args },
+                                    })
+                                    .collect();
+                                on_chunk(StreamChunk::ToolCalls(tool_calls));
+                            }
                         }
                     }
                 }
             }
+        }
+
+        // Stream ended without [DONE] — emit any pending tool calls.
+        if !tool_calls_acc.is_empty() {
+            let mut calls: Vec<_> = tool_calls_acc.drain().collect();
+            calls.sort_by_key(|(idx, _)| *idx);
+            let tool_calls: Vec<crate::tools::ToolCall> = calls
+                .into_iter()
+                .map(|(_, (id, name, args))| crate::tools::ToolCall {
+                    id,
+                    kind: "function".to_owned(),
+                    function: crate::tools::ToolCallFunction { name, arguments: args },
+                })
+                .collect();
+            on_chunk(StreamChunk::ToolCalls(tool_calls));
         }
 
         on_chunk(StreamChunk::Done);

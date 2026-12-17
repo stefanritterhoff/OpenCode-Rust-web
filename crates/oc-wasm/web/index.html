@@ -156,6 +156,26 @@
       background: var(--assistant-bubble);
       border: 1px solid var(--border);
     }
+    .message.tool_call {
+      align-self: flex-start;
+      background: #1a1a2e;
+      border: 1px solid #2d2d44;
+      font-family: 'SF Mono', 'Fira Code', monospace;
+      font-size: 12px;
+      color: #a9dc76;
+      max-width: 90%;
+    }
+    .message.tool_result {
+      align-self: flex-start;
+      background: #0d1117;
+      border: 1px solid #1f2937;
+      font-family: 'SF Mono', 'Fira Code', monospace;
+      font-size: 11px;
+      color: var(--muted);
+      max-width: 90%;
+      max-height: 120px;
+      overflow-y: auto;
+    }
     .message .role {
       font-size: 10px;
       text-transform: uppercase;
@@ -223,6 +243,7 @@
 
   <div class="tabs">
     <div class="tab active" data-tab="chat">Chat</div>
+    <div class="tab" data-tab="files">Files</div>
     <div class="tab" data-tab="provider">Provider</div>
     <div class="tab" data-tab="themes">Themes</div>
     <div class="tab" data-tab="events">Events</div>
@@ -247,6 +268,30 @@
     <div class="row" style="margin-top: 0.75rem;">
       <button id="new-session-btn" class="secondary">+ New session</button>
       <button id="delete-session-btn" class="secondary" disabled>Delete session</button>
+      <label style="font-size: 12px; color: var(--muted); margin-left: auto;">
+        <input type="checkbox" id="tools-mode"> Agent mode (tools + Python)
+      </label>
+    </div>
+  </div>
+
+  <!-- Files tab -->
+  <div class="tab-content" id="tab-files">
+    <div class="panel">
+      <h2>OPFS Filesystem</h2>
+      <div class="row" style="margin-bottom: 0.5rem;">
+        <button id="refresh-files-btn" class="secondary">Refresh</button>
+        <button id="demo-files-btn" class="secondary">Create demo files</button>
+        <span style="font-size: 12px; color: var(--muted);" id="fs-status"></span>
+      </div>
+      <pre id="file-list"></pre>
+    </div>
+    <div class="panel">
+      <h2>File viewer</h2>
+      <div class="row" style="margin-bottom: 0.5rem;">
+        <input type="text" id="file-path-input" placeholder="path/to/file.py" size="40">
+        <button id="read-file-btn" class="secondary">Read</button>
+      </div>
+      <pre id="file-content"></pre>
     </div>
   </div>
 
@@ -307,6 +352,7 @@
     </div>
   </div>
 
+  <script src="bridge.js"></script>
   <script type="module">
     import init, {
       version,
@@ -370,6 +416,7 @@
       switch (event.type) {
         case 'session_created':
           refreshSessionList();
+          saveSnapshot();
           break;
         case 'session_deleted':
           if (currentSessionId === event.session_id) {
@@ -377,11 +424,13 @@
             renderMessages();
           }
           refreshSessionList();
+          saveSnapshot();
           break;
         case 'message_added':
           if (event.message.session_id === currentSessionId) {
             renderMessages();
           }
+          saveSnapshot();
           break;
         case 'text_delta':
           if (event.session_id === currentSessionId) {
@@ -393,6 +442,7 @@
             streamingMessageId = null;
             renderMessages();
           }
+          saveSnapshot();
           break;
         case 'error':
           logEvent('engine error: ' + event.message, 'err');
@@ -498,18 +548,97 @@
       if (!content || !currentSessionId) return;
       input.value = '';
       $('send-btn').disabled = true;
+      const toolsMode = $('tools-mode').checked;
       try {
-        const msg = JSON.parse(await engine.send_message_streaming(currentSessionId, content));
+        let msg;
+        if (toolsMode) {
+          logEvent('agent loop started (tools enabled)', 'ok');
+          msg = JSON.parse(await engine.send_message_with_tools(currentSessionId, content, 10));
+        } else {
+          msg = JSON.parse(await engine.send_message_streaming(currentSessionId, content));
+        }
         streamingMessageId = null;
-        logEvent('streaming complete: ' + msg.id, 'ok');
+        logEvent('complete: ' + msg.id, 'ok');
         renderMessages();
         pollEvents();
+        saveSnapshot();
+        refreshFileList();
       } catch (e) {
         logEvent('send failed: ' + (e.message || e), 'err');
         streamingMessageId = null;
         renderMessages();
       } finally {
         $('send-btn').disabled = false;
+      }
+    }
+
+    // --- Persistence ---
+    let saveTimer = null;
+    function saveSnapshot() {
+      if (saveTimer) clearTimeout(saveTimer);
+      saveTimer = setTimeout(async () => {
+        try {
+          const json = engine.dump();
+          await globalThis.rscode.db.saveSnapshot(json);
+          logEvent('snapshot saved (' + json.length + ' bytes)');
+        } catch (e) {
+          logEvent('snapshot save failed: ' + e.message, 'err');
+        }
+      }, 500);
+    }
+
+    async function loadSnapshot() {
+      try {
+        const json = await globalThis.rscode.db.loadSnapshot();
+        if (json) {
+          engine.hydrate(json);
+          logEvent('snapshot loaded (' + json.length + ' bytes)', 'ok');
+          return true;
+        }
+      } catch (e) {
+        logEvent('snapshot load failed: ' + e.message, 'err');
+      }
+      return false;
+    }
+
+    // --- File browser ---
+    async function refreshFileList() {
+      try {
+        const files = await globalThis.rscode.fs.walk();
+        const el = $('file-list');
+        if (files.length === 0) {
+          el.textContent = '(empty — click "Create demo files" or ask the agent to write some)';
+        } else {
+          el.textContent = files.join('\n');
+        }
+        $('fs-status').textContent = files.length + ' files';
+      } catch (e) {
+        $('file-list').textContent = 'Error: ' + e.message;
+      }
+    }
+
+    async function createDemoFiles() {
+      const demo = {
+        'hello.py': 'print("Hello from OPFS!")\nprint("2 + 2 =", 2 + 2)\n',
+        'data.csv': 'name,value\nalpha,10\nbeta,20\ngamma,30\n',
+        'src/main.py': 'def greet(name):\n    return f"Hello, {name}!"\n\nprint(greet("World"))\n',
+        'README.md': '# Demo Workspace\n\nFiles live in OPFS. The agent can read, write, and run Python on them.\n',
+      };
+      for (const [path, content] of Object.entries(demo)) {
+        await globalThis.rscode.fs.write(path, content);
+      }
+      logEvent('demo files created', 'ok');
+      refreshFileList();
+    }
+
+    async function readFile() {
+      const path = $('file-path-input').value.trim();
+      if (!path) return;
+      try {
+        const content = await globalThis.rscode.fs.read(path);
+        $('file-content').textContent = content;
+      } catch (e) {
+        $('file-content').textContent = 'Error: ' + e.message;
       }
     }
 
@@ -604,6 +733,9 @@
         subscription = engine.subscribe();
         logEvent('Engine created, subscribed to events', 'ok');
 
+        // Try to restore from IndexedDB.
+        const restored = await loadSnapshot();
+
         $('new-session-btn').addEventListener('click', createSession);
         $('delete-session-btn').addEventListener('click', deleteCurrentSession);
         $('send-btn').addEventListener('click', sendMessage);
@@ -614,13 +746,24 @@
           $('event-log').innerHTML = '';
         });
         $('apply-provider-btn').addEventListener('click', applyProvider);
+        $('refresh-files-btn').addEventListener('click', refreshFileList);
+        $('demo-files-btn').addEventListener('click', createDemoFiles);
+        $('read-file-btn').addEventListener('click', readFile);
 
         initThemes();
         refreshSessionList();
+        refreshFileList();
         startPolling();
 
-        // Auto-create a first session for convenience
-        createSession();
+        // Pre-load Pyodide in the background so it's ready when needed.
+        globalThis.rscode.py.init().then(() => {
+          logEvent('Pyodide worker ready', 'ok');
+        }).catch((e) => {
+          logEvent('Pyodide preload failed: ' + e.message, 'err');
+        });
+
+        // Auto-create a first session only if none were restored.
+        if (!restored) createSession();
       } catch (e) {
         $('status-badge').textContent = 'failed';
         $('status-badge').className = 'badge err';

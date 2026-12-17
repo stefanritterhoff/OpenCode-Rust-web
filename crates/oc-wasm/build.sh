@@ -15,5 +15,5 @@ wasm-bindgen --target web \
   target/wasm32-unknown-unknown/release/oc_wasm.wasm
 
 echo "==> Done. Serve with:"
-echo "    cd crates/oc-wasm/web && python3 -m http.server 8080"
-echo "    open http://localhost:8080"
+echo "    cd crates/oc-wasm && python3 -m http.server 8080"
+echo "    open http://localhost:8080/web/index.html"

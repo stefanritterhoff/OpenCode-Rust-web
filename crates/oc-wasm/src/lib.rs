@@ -34,6 +34,7 @@
 
 pub mod engine;
 pub mod provider;
+pub mod tools;
 
 use std::sync::Arc;
 
@@ -215,10 +216,7 @@ impl WasmEngine {
         let history = self.inner.list_messages(session_id);
         let request_messages: Vec<ChatRequestMessage> = history
             .iter()
-            .map(|m| ChatRequestMessage {
-                role: m.role.clone(),
-                content: m.content.clone(),
-            })
+            .map(|m| ChatRequestMessage::text(&m.role, &m.content))
             .collect();
 
         // Create the assistant message placeholder.
@@ -234,7 +232,7 @@ impl WasmEngine {
         let mid = assistant_id.clone();
 
         let result = provider
-            .chat(&request_messages, &move |chunk| match chunk {
+            .chat(&request_messages, None, &move |chunk| match chunk {
                 StreamChunk::Delta(delta) => {
                     engine.append_delta(&sid, &mid, &delta);
                 }
@@ -243,6 +241,9 @@ impl WasmEngine {
                 }
                 StreamChunk::Error(err) => {
                     engine.emit_error(&err);
+                }
+                StreamChunk::ToolCalls(_) => {
+                    // No-op in non-tool mode.
                 }
             })
             .await;
@@ -270,6 +271,157 @@ impl WasmEngine {
         WasmEventSubscription {
             rx: self.inner.subscribe(),
         }
+    }
+
+    /// Dump all sessions and messages as a JSON string. The JS host should
+    /// persist this to IndexedDB and call `hydrate()` on next boot.
+    pub fn dump(&self) -> String {
+        self.inner.dump()
+    }
+
+    /// Hydrate the engine from a JSON snapshot previously produced by `dump()`.
+    pub fn hydrate(&self, json: &str) -> Result<(), JsError> {
+        self.inner.hydrate(json).map_err(|e| JsError::new(&e))
+    }
+
+    /// Send a user message and run the agent loop: the LLM can call tools
+    /// (read_file, write_file, list_files, run_python), and the loop continues
+    /// until the LLM responds with plain text or `max_iterations` is reached.
+    ///
+    /// Returns the final assistant message as a JSON string.
+    ///
+    /// Tool execution events are emitted on the event bus as they happen:
+    /// subscribe with `subscribe()` and poll to observe tool calls in real time.
+    pub async fn send_message_with_tools(
+        &self,
+        session_id: &str,
+        content: &str,
+        max_iterations: usize,
+    ) -> Result<String, JsError> {
+        // Store the user message for display.
+        self.inner.add_message(session_id, "user", content);
+
+        let tool_defs = tools::tool_definitions();
+        let provider = {
+            let guard = self.provider.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&guard)
+        };
+
+        // Build the initial conversation from display messages.
+        let history = self.inner.list_messages(session_id);
+        let mut conversation: Vec<ChatRequestMessage> = history
+            .iter()
+            .map(|m| ChatRequestMessage::text(&m.role, &m.content))
+            .collect();
+
+        let mut final_message_id = String::new();
+
+        for _iteration in 0..max_iterations {
+            // Collect tool calls and text from this round.
+            let collected_tool_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let collected_text = Arc::new(std::sync::Mutex::new(String::new()));
+            let assistant_id = uuid::Uuid::new_v4().to_string();
+
+            let tc_clone = Arc::clone(&collected_tool_calls);
+            let text_clone = Arc::clone(&collected_text);
+            let engine = Arc::clone(&self.inner);
+            let sid = session_id.to_owned();
+            let mid = assistant_id.clone();
+
+            let result = provider
+                .chat(
+                    &conversation,
+                    Some(&tool_defs),
+                    &move |chunk| match chunk {
+                        StreamChunk::Delta(delta) => {
+                            if let Ok(mut text) = text_clone.lock() {
+                                text.push_str(&delta);
+                            }
+                            engine.append_delta(&sid, &mid, &delta);
+                        }
+                        StreamChunk::Done => {
+                            engine.complete_message(&sid, &mid);
+                        }
+                        StreamChunk::Error(err) => {
+                            engine.emit_error(&err);
+                        }
+                        StreamChunk::ToolCalls(calls) => {
+                            if let Ok(mut tc) = tc_clone.lock() {
+                                tc.extend(calls);
+                            }
+                        }
+                    },
+                )
+                .await;
+
+            if let Err(e) = result {
+                return Err(JsError::new(&e));
+            }
+
+            let tool_calls = {
+                let guard = collected_tool_calls.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            };
+            let text = {
+                let guard = collected_text.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            };
+
+            // If the LLM made tool calls, execute them and continue the loop.
+            if !tool_calls.is_empty() {
+                // Add the assistant message with tool_calls to the conversation.
+                conversation.push(ChatRequestMessage::assistant_with_tools(
+                    tool_calls.clone(),
+                    if text.is_empty() { None } else { Some(text.clone()) },
+                ));
+
+                // Show tool calls in the UI as a system-style message.
+                for call in &tool_calls {
+                    let args_preview: String = call.function.arguments.chars().take(120).collect();
+                    self.inner.add_message(
+                        session_id,
+                        "tool_call",
+                        &format!("🔧 {} ({})", call.function.name, args_preview),
+                    );
+                }
+
+                // Execute each tool and add results to the conversation.
+                for call in &tool_calls {
+                    let tool_result = tools::execute_tool(call).await;
+
+                    // Add to LLM conversation in proper OpenAI format.
+                    conversation.push(ChatRequestMessage::tool_result(
+                        &tool_result.tool_call_id,
+                        &tool_result.content,
+                    ));
+
+                    // Show abbreviated result in the UI.
+                    let result_preview: String = tool_result.content.chars().take(300).collect();
+                    self.inner.add_message(
+                        session_id,
+                        "tool_result",
+                        &format!("📋 {}", result_preview),
+                    );
+                }
+
+                final_message_id = assistant_id;
+                continue;
+            }
+
+            // No tool calls — the LLM gave a final text response. Done.
+            // The text was already appended to the display via append_delta.
+            final_message_id = assistant_id;
+            break;
+        }
+
+        // Return the final assistant message.
+        let messages = self.inner.list_messages(session_id);
+        let msg = messages
+            .iter()
+            .find(|m| m.id == final_message_id)
+            .or_else(|| messages.iter().rev().find(|m| m.role == "assistant"))
+            .ok_or_else(|| JsError::new("no assistant message found after agent loop"))?;
+        to_json(msg)
     }
 }
 

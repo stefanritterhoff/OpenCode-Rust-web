@@ -248,4 +248,51 @@ impl Engine {
             message_id: message_id.to_owned(),
         });
     }
+
+    /// Dump all sessions and messages as a JSON string for persistence.
+    pub fn dump(&self) -> String {
+        let sessions: Vec<ChatSession> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let messages: HashMap<String, Vec<ChatMessage>> = self
+            .messages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let snapshot = serde_json::json!({
+            "sessions": sessions,
+            "messages": messages,
+        });
+        serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// Hydrate the engine from a JSON snapshot produced by `dump()`.
+    pub fn hydrate(&self, json: &str) -> Result<(), String> {
+        let snapshot: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("parse snapshot: {e}"))?;
+
+        if let Some(sessions) = snapshot.get("sessions").and_then(|v| v.as_array()) {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            for s in sessions {
+                if let Ok(session) = serde_json::from_value::<ChatSession>(s.clone()) {
+                    map.insert(session.id.clone(), session);
+                }
+            }
+        }
+
+        if let Some(messages) = snapshot.get("messages").and_then(|v| v.as_object()) {
+            let mut map = self.messages.lock().unwrap_or_else(|e| e.into_inner());
+            for (sid, msgs) in messages {
+                if let Ok(list) = serde_json::from_value::<Vec<ChatMessage>>(msgs.clone()) {
+                    map.insert(sid.clone(), list);
+                }
+            }
+        }
+
+        Ok(())
+    }
 }

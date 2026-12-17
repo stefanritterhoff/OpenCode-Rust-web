@@ -15,6 +15,7 @@ members = [
     "crates/oc-tui",
     "crates/oc-tui-core",
     "crates/oc-cli",
+    "crates/oc-wasm",
     "tools/openapi-gen",
     "tools/parity",
     "third_party/oc-uqr",

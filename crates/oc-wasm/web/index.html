@@ -1,0 +1,777 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>oc-wasm — opencode in the browser</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --fg: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --border: #30363d;
+      --panel: #161b22;
+      --green: #3fb950;
+      --red: #f85149;
+      --user-bubble: #0d2440;
+      --assistant-bubble: #161b22;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 1.5rem;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+    h1 { font-size: 1.3rem; margin: 0 0 0.25rem; }
+    .subtitle { color: var(--muted); margin-bottom: 1.5rem; font-size: 13px; }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1rem 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .panel h2 {
+      font-size: 0.8rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin: 0 0 0.75rem;
+    }
+    .row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+    button {
+      background: var(--accent);
+      color: #000;
+      border: none;
+      border-radius: 6px;
+      padding: 0.4rem 1rem;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { opacity: 0.85; }
+    button:disabled { opacity: 0.4; cursor: default; }
+    button.secondary {
+      background: transparent;
+      color: var(--fg);
+      border: 1px solid var(--border);
+    }
+    select, input {
+      background: var(--bg);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.4rem 0.6rem;
+      font-size: 13px;
+    }
+    pre {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.75rem;
+      overflow: auto;
+      max-height: 200px;
+      font-size: 12px;
+      font-family: 'SF Mono', 'Fira Code', monospace;
+      white-space: pre-wrap;
+      word-break: break-all;
+      margin: 0.5rem 0 0;
+    }
+    .ok { color: var(--green); }
+    .err { color: var(--red); }
+    .badge {
+      display: inline-block;
+      padding: 0.1rem 0.5rem;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--border);
+      color: var(--muted);
+    }
+    .badge.ok { background: #0d3317; color: var(--green); }
+    .badge.err { background: #3d1515; color: var(--red); }
+
+    /* Chat layout */
+    .chat-layout {
+      display: grid;
+      grid-template-columns: 220px 1fr;
+      gap: 1rem;
+      height: 500px;
+    }
+    .session-list {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-y: auto;
+      padding: 0.5rem;
+    }
+    .session-item {
+      padding: 0.5rem 0.75rem;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+      margin-bottom: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .session-item:hover { background: var(--border); }
+    .session-item.active { background: var(--user-bubble); color: var(--accent); }
+    .chat-main {
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .messages {
+      flex: 1;
+      overflow-y: auto;
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+    .message {
+      max-width: 80%;
+      padding: 0.6rem 0.9rem;
+      border-radius: 12px;
+      font-size: 13px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .message.user {
+      align-self: flex-end;
+      background: var(--user-bubble);
+      border: 1px solid #1a3a5c;
+    }
+    .message.assistant {
+      align-self: flex-start;
+      background: var(--assistant-bubble);
+      border: 1px solid var(--border);
+    }
+    .message.tool_call {
+      align-self: flex-start;
+      background: #1a1a2e;
+      border: 1px solid #2d2d44;
+      font-family: 'SF Mono', 'Fira Code', monospace;
+      font-size: 12px;
+      color: #a9dc76;
+      max-width: 90%;
+    }
+    .message.tool_result {
+      align-self: flex-start;
+      background: #0d1117;
+      border: 1px solid #1f2937;
+      font-family: 'SF Mono', 'Fira Code', monospace;
+      font-size: 11px;
+      color: var(--muted);
+      max-width: 90%;
+      max-height: 120px;
+      overflow-y: auto;
+    }
+    .message .role {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 0.25rem;
+    }
+    .message.streaming::after {
+      content: '▊';
+      animation: blink 1s step-end infinite;
+      color: var(--accent);
+    }
+    @keyframes blink { 50% { opacity: 0; } }
+    .composer {
+      display: flex;
+      gap: 0.5rem;
+      padding: 0.75rem;
+      border-top: 1px solid var(--border);
+    }
+    .composer input { flex: 1; }
+    .empty-state {
+      color: var(--muted);
+      text-align: center;
+      padding: 2rem;
+      font-size: 13px;
+    }
+    #event-log { max-height: 150px; font-size: 11px; }
+    .tabs { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
+    .tab {
+      padding: 0.4rem 1rem;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+    }
+    .tab.active { background: var(--user-bubble); color: var(--accent); border-color: var(--accent); }
+    .tab-content { display: none; }
+    .tab-content.active { display: block; }
+    .form-grid {
+      display: grid;
+      grid-template-columns: 120px 1fr;
+      gap: 0.5rem;
+      align-items: center;
+      font-size: 13px;
+    }
+    .form-grid label { color: var(--muted); }
+    .swatch {
+      width: 32px; height: 32px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <h1>oc-wasm</h1>
+  <div class="subtitle">opencode runtime compiled to WebAssembly — running entirely in this browser tab</div>
+
+  <div class="row" style="margin-bottom: 1rem;">
+    <span>Version: <strong id="version">loading…</strong></span>
+    <span class="badge" id="status-badge">initializing</span>
+    <span class="badge" id="provider-badge">echo provider</span>
+  </div>
+
+  <div class="tabs">
+    <div class="tab active" data-tab="chat">Chat</div>
+    <div class="tab" data-tab="files">Files</div>
+    <div class="tab" data-tab="provider">Provider</div>
+    <div class="tab" data-tab="themes">Themes</div>
+    <div class="tab" data-tab="events">Events</div>
+  </div>
+
+  <!-- Chat tab -->
+  <div class="tab-content active" id="tab-chat">
+    <div class="chat-layout">
+      <div class="session-list" id="session-list">
+        <div class="empty-state">No sessions</div>
+      </div>
+      <div class="chat-main">
+        <div class="messages" id="messages">
+          <div class="empty-state">Create or select a session to start chatting</div>
+        </div>
+        <div class="composer">
+          <input type="text" id="message-input" placeholder="Type a message…" disabled>
+          <button id="send-btn" disabled>Send</button>
+        </div>
+      </div>
+    </div>
+    <div class="row" style="margin-top: 0.75rem;">
+      <button id="new-session-btn" class="secondary">+ New session</button>
+      <button id="delete-session-btn" class="secondary" disabled>Delete session</button>
+      <label style="font-size: 12px; color: var(--muted); margin-left: auto;">
+        <input type="checkbox" id="tools-mode"> Agent mode (tools + Python)
+      </label>
+    </div>
+  </div>
+
+  <!-- Files tab -->
+  <div class="tab-content" id="tab-files">
+    <div class="panel">
+      <h2>OPFS Filesystem</h2>
+      <div class="row" style="margin-bottom: 0.5rem;">
+        <button id="refresh-files-btn" class="secondary">Refresh</button>
+        <button id="demo-files-btn" class="secondary">Create demo files</button>
+        <span style="font-size: 12px; color: var(--muted);" id="fs-status"></span>
+      </div>
+      <pre id="file-list"></pre>
+    </div>
+    <div class="panel">
+      <h2>File viewer</h2>
+      <div class="row" style="margin-bottom: 0.5rem;">
+        <input type="text" id="file-path-input" placeholder="path/to/file.py" size="40">
+        <button id="read-file-btn" class="secondary">Read</button>
+      </div>
+      <pre id="file-content"></pre>
+    </div>
+  </div>
+
+  <!-- Provider tab -->
+  <div class="tab-content" id="tab-provider">
+    <div class="panel">
+      <h2>LLM Provider Configuration</h2>
+      <div class="form-grid">
+        <label>Provider</label>
+        <select id="provider-kind">
+          <option value="echo">Echo (offline)</option>
+          <option value="openai">OpenAI-compatible (fetch)</option>
+        </select>
+        <label>Base URL</label>
+        <input type="text" id="provider-url" placeholder="https://api.openai.com/v1" size="50">
+        <label>API Key</label>
+        <input type="password" id="provider-key" placeholder="sk-…" size="50">
+        <label>Model</label>
+        <input type="text" id="provider-model" placeholder="gpt-4o" size="50">
+      </div>
+      <div class="row" style="margin-top: 0.75rem;">
+        <button id="apply-provider-btn">Apply</button>
+        <span style="font-size: 12px; color: var(--muted);">
+          CORS applies for fetch provider. For local Ollama: <code>OLLAMA_ORIGINS=*</code>
+        </span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Themes tab -->
+  <div class="tab-content" id="tab-themes">
+    <div class="panel">
+      <h2>Theme engine (oc-theme on WASM)</h2>
+      <div class="row">
+        <select id="theme-select"></select>
+        <select id="mode-select">
+          <option value="dark">dark</option>
+          <option value="light">light</option>
+        </select>
+        <button id="resolve-btn">Resolve theme</button>
+      </div>
+      <div id="swatches" style="display: flex; gap: 4px; margin-top: 0.5rem; flex-wrap: wrap;"></div>
+      <pre id="theme-output" style="display:none"></pre>
+    </div>
+  </div>
+
+  <!-- Events tab -->
+  <div class="tab-content" id="tab-events">
+    <div class="panel">
+      <h2>Event stream (tokio broadcast on WASM)</h2>
+      <div class="row" style="margin-bottom: 0.5rem;">
+        <button id="clear-events-btn" class="secondary">Clear</button>
+        <label style="font-size: 12px; color: var(--muted);">
+          <input type="checkbox" id="event-polling" checked> Auto-poll
+        </label>
+      </div>
+      <pre id="event-log"></pre>
+    </div>
+  </div>
+
+  <script src="bridge.js"></script>
+  <script type="module">
+    import init, {
+      version,
+      builtin_theme_names,
+      builtin_theme_source,
+      migrate_theme_v1,
+      resolve_theme,
+      WasmEngine,
+    } from '../pkg/oc_wasm.js';
+
+    let engine = null;
+    let subscription = null;
+    let currentSessionId = null;
+    let pollTimer = null;
+    let streamingMessageId = null;
+
+    const $ = (id) => document.getElementById(id);
+
+    function logEvent(msg, cls = '') {
+      const el = $('event-log');
+      const line = document.createElement('div');
+      line.className = cls;
+      line.textContent = `[${new Date().toISOString().slice(11, 19)}] ${msg}`;
+      el.appendChild(line);
+      el.scrollTop = el.scrollHeight;
+    }
+
+    // --- Tab switching ---
+    document.querySelectorAll('.tab').forEach(tab => {
+      tab.addEventListener('click', () => {
+        document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+        document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+        tab.classList.add('active');
+        $('tab-' + tab.dataset.tab).classList.add('active');
+      });
+    });
+
+    // --- Event polling ---
+    function pollEvents() {
+      if (!subscription) return;
+      try {
+        let result;
+        while ((result = subscription.poll()) !== 'null') {
+          const event = JSON.parse(result);
+          logEvent(JSON.stringify(event));
+          handleEngineEvent(event);
+        }
+      } catch (e) {
+        logEvent('poll error: ' + (e.message || e), 'err');
+      }
+    }
+
+    function startPolling() {
+      if (pollTimer) return;
+      pollTimer = setInterval(() => {
+        if ($('event-polling').checked) pollEvents();
+      }, 50);
+    }
+
+    function handleEngineEvent(event) {
+      switch (event.type) {
+        case 'session_created':
+          refreshSessionList();
+          saveSnapshot();
+          break;
+        case 'session_deleted':
+          if (currentSessionId === event.session_id) {
+            currentSessionId = null;
+            renderMessages();
+          }
+          refreshSessionList();
+          saveSnapshot();
+          break;
+        case 'message_added':
+          if (event.message.session_id === currentSessionId) {
+            renderMessages();
+          }
+          saveSnapshot();
+          break;
+        case 'text_delta':
+          if (event.session_id === currentSessionId) {
+            handleTextDelta(event);
+          }
+          break;
+        case 'message_completed':
+          if (event.session_id === currentSessionId) {
+            streamingMessageId = null;
+            renderMessages();
+          }
+          saveSnapshot();
+          break;
+        case 'error':
+          logEvent('engine error: ' + event.message, 'err');
+          break;
+      }
+    }
+
+    function handleTextDelta(event) {
+      // Find or create the streaming message element and append the delta.
+      const container = $('messages');
+      let el = container.querySelector(`[data-message-id="${event.message_id}"]`);
+      if (!el) {
+        renderMessages();
+        el = container.querySelector(`[data-message-id="${event.message_id}"]`);
+        if (!el) return;
+      }
+      const content = el.querySelector('.content');
+      if (content) {
+        content.textContent += event.delta;
+        container.scrollTop = container.scrollHeight;
+      }
+    }
+
+    // --- Session management ---
+    async function refreshSessionList() {
+      const sessions = JSON.parse(engine.list_sessions());
+      const list = $('session-list');
+      list.innerHTML = '';
+      if (sessions.length === 0) {
+        list.innerHTML = '<div class="empty-state">No sessions</div>';
+        return;
+      }
+      for (const session of sessions) {
+        const item = document.createElement('div');
+        item.className = 'session-item' + (session.id === currentSessionId ? ' active' : '');
+        item.textContent = session.title;
+        item.title = session.id;
+        item.addEventListener('click', () => selectSession(session.id));
+        list.appendChild(item);
+      }
+    }
+
+    function selectSession(id) {
+      currentSessionId = id;
+      $('message-input').disabled = false;
+      $('send-btn').disabled = false;
+      $('delete-session-btn').disabled = false;
+      refreshSessionList();
+      renderMessages();
+    }
+
+    function renderMessages() {
+      const container = $('messages');
+      container.innerHTML = '';
+      if (!currentSessionId) {
+        container.innerHTML = '<div class="empty-state">Create or select a session to start chatting</div>';
+        return;
+      }
+      const messages = JSON.parse(engine.list_messages(currentSessionId));
+      if (messages.length === 0) {
+        container.innerHTML = '<div class="empty-state">No messages yet. Say hello!</div>';
+        return;
+      }
+      for (const msg of messages) {
+        const el = document.createElement('div');
+        el.className = 'message ' + msg.role;
+        if (msg.id === streamingMessageId) el.classList.add('streaming');
+        el.dataset.messageId = msg.id;
+        const role = document.createElement('div');
+        role.className = 'role';
+        role.textContent = msg.role;
+        const content = document.createElement('div');
+        content.className = 'content';
+        content.textContent = msg.content;
+        el.appendChild(role);
+        el.appendChild(content);
+        container.appendChild(el);
+      }
+      container.scrollTop = container.scrollHeight;
+    }
+
+    async function createSession() {
+      const session = JSON.parse(engine.create_session(null));
+      logEvent('created session ' + session.id, 'ok');
+      selectSession(session.id);
+    }
+
+    function deleteCurrentSession() {
+      if (!currentSessionId) return;
+      engine.delete_session(currentSessionId);
+      logEvent('deleted session ' + currentSessionId);
+      currentSessionId = null;
+      $('message-input').disabled = true;
+      $('send-btn').disabled = true;
+      $('delete-session-btn').disabled = true;
+      renderMessages();
+      refreshSessionList();
+    }
+
+    async function sendMessage() {
+      const input = $('message-input');
+      const content = input.value.trim();
+      if (!content || !currentSessionId) return;
+      input.value = '';
+      $('send-btn').disabled = true;
+      const toolsMode = $('tools-mode').checked;
+      try {
+        let msg;
+        if (toolsMode) {
+          logEvent('agent loop started (tools enabled)', 'ok');
+          msg = JSON.parse(await engine.send_message_with_tools(currentSessionId, content, 10));
+        } else {
+          msg = JSON.parse(await engine.send_message_streaming(currentSessionId, content));
+        }
+        streamingMessageId = null;
+        logEvent('complete: ' + msg.id, 'ok');
+        renderMessages();
+        pollEvents();
+        saveSnapshot();
+        refreshFileList();
+      } catch (e) {
+        logEvent('send failed: ' + (e.message || e), 'err');
+        streamingMessageId = null;
+        renderMessages();
+      } finally {
+        $('send-btn').disabled = false;
+      }
+    }
+
+    // --- Persistence ---
+    let saveTimer = null;
+    function saveSnapshot() {
+      if (saveTimer) clearTimeout(saveTimer);
+      saveTimer = setTimeout(async () => {
+        try {
+          const json = engine.dump();
+          await globalThis.rscode.db.saveSnapshot(json);
+          logEvent('snapshot saved (' + json.length + ' bytes)');
+        } catch (e) {
+          logEvent('snapshot save failed: ' + e.message, 'err');
+        }
+      }, 500);
+    }
+
+    async function loadSnapshot() {
+      try {
+        const json = await globalThis.rscode.db.loadSnapshot();
+        if (json) {
+          engine.hydrate(json);
+          logEvent('snapshot loaded (' + json.length + ' bytes)', 'ok');
+          return true;
+        }
+      } catch (e) {
+        logEvent('snapshot load failed: ' + e.message, 'err');
+      }
+      return false;
+    }
+
+    // --- File browser ---
+    async function refreshFileList() {
+      try {
+        const files = await globalThis.rscode.fs.walk();
+        const el = $('file-list');
+        if (files.length === 0) {
+          el.textContent = '(empty — click "Create demo files" or ask the agent to write some)';
+        } else {
+          el.textContent = files.join('\n');
+        }
+        $('fs-status').textContent = files.length + ' files';
+      } catch (e) {
+        $('file-list').textContent = 'Error: ' + e.message;
+      }
+    }
+
+    async function createDemoFiles() {
+      const demo = {
+        'hello.py': 'print("Hello from OPFS!")\nprint("2 + 2 =", 2 + 2)\n',
+        'data.csv': 'name,value\nalpha,10\nbeta,20\ngamma,30\n',
+        'src/main.py': 'def greet(name):\n    return f"Hello, {name}!"\n\nprint(greet("World"))\n',
+        'README.md': '# Demo Workspace\n\nFiles live in OPFS. The agent can read, write, and run Python on them.\n',
+      };
+      for (const [path, content] of Object.entries(demo)) {
+        await globalThis.rscode.fs.write(path, content);
+      }
+      logEvent('demo files created', 'ok');
+      refreshFileList();
+    }
+
+    async function readFile() {
+      const path = $('file-path-input').value.trim();
+      if (!path) return;
+      try {
+        const content = await globalThis.rscode.fs.read(path);
+        $('file-content').textContent = content;
+      } catch (e) {
+        $('file-content').textContent = 'Error: ' + e.message;
+      }
+    }
+
+    // --- Provider configuration ---
+    function applyProvider() {
+      const config = {
+        kind: $('provider-kind').value,
+        base_url: $('provider-url').value,
+        api_key: $('provider-key').value,
+        model: $('provider-model').value,
+      };
+      try {
+        engine.set_provider(JSON.stringify(config));
+        const badge = $('provider-badge');
+        badge.textContent = config.kind === 'echo' ? 'echo provider' : `${config.model || 'openai'} provider`;
+        badge.className = 'badge ok';
+        logEvent('provider configured: ' + config.kind, 'ok');
+      } catch (e) {
+        logEvent('provider config failed: ' + (e.message || e), 'err');
+      }
+    }
+
+    // --- Themes ---
+    function initThemes() {
+      const names = JSON.parse(builtin_theme_names());
+      logEvent(`Loaded ${names.length} builtin themes from WASM`);
+      const select = $('theme-select');
+      for (const name of names) {
+        const opt = document.createElement('option');
+        opt.value = name;
+        opt.textContent = name;
+        select.appendChild(opt);
+      }
+      select.value = 'tokyonight';
+
+      $('resolve-btn').addEventListener('click', () => {
+        try {
+          const name = select.value;
+          const mode = $('mode-select').value;
+          const src = builtin_theme_source(name);
+          if (!src) { logEvent(`theme '${name}' not found`, 'err'); return; }
+          const v2doc = migrate_theme_v1(src);
+          const resolved = JSON.parse(resolve_theme(v2doc, mode));
+          logEvent(`Resolved theme '${name}' (${mode})`, 'ok');
+          showSwatches(resolved);
+          const out = $('theme-output');
+          out.style.display = 'block';
+          out.textContent = JSON.stringify(resolved, null, 2).slice(0, 2000);
+        } catch (e) {
+          logEvent(`theme resolve failed: ${e.message || e}`, 'err');
+        }
+      });
+    }
+
+    function showSwatches(resolved) {
+      const container = $('swatches');
+      container.innerHTML = '';
+      const tokens = resolved.tokens || resolved;
+      const keys = ['background', 'backgroundPanel', 'text', 'textMuted', 'primary', 'secondary', 'accent', 'success', 'warning', 'error', 'border', 'borderActive'];
+      for (const key of keys) {
+        const color = findColor(tokens, key);
+        if (color) {
+          const el = document.createElement('div');
+          el.className = 'swatch';
+          el.style.background = color;
+          el.title = `${key}: ${color}`;
+          container.appendChild(el);
+        }
+      }
+    }
+
+    function findColor(obj, key) {
+      if (!obj || typeof obj !== 'object') return null;
+      if (typeof obj[key] === 'string' && obj[key].startsWith('#')) return obj[key];
+      for (const k of Object.keys(obj)) {
+        const v = findColor(obj[k], key);
+        if (v) return v;
+      }
+      return null;
+    }
+
+    // --- Init ---
+    async function main() {
+      try {
+        await init();
+        $('status-badge').textContent = 'ready';
+        $('status-badge').className = 'badge ok';
+        $('version').textContent = version();
+        logEvent('WASM module initialized, version ' + version(), 'ok');
+
+        engine = new WasmEngine();
+        subscription = engine.subscribe();
+        logEvent('Engine created, subscribed to events', 'ok');
+
+        // Try to restore from IndexedDB.
+        const restored = await loadSnapshot();
+
+        $('new-session-btn').addEventListener('click', createSession);
+        $('delete-session-btn').addEventListener('click', deleteCurrentSession);
+        $('send-btn').addEventListener('click', sendMessage);
+        $('message-input').addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') sendMessage();
+        });
+        $('clear-events-btn').addEventListener('click', () => {
+          $('event-log').innerHTML = '';
+        });
+        $('apply-provider-btn').addEventListener('click', applyProvider);
+        $('refresh-files-btn').addEventListener('click', refreshFileList);
+        $('demo-files-btn').addEventListener('click', createDemoFiles);
+        $('read-file-btn').addEventListener('click', readFile);
+
+        initThemes();
+        refreshSessionList();
+        refreshFileList();
+        startPolling();
+
+        // Pre-load Pyodide in the background so it's ready when needed.
+        globalThis.rscode.py.init().then(() => {
+          logEvent('Pyodide worker ready', 'ok');
+        }).catch((e) => {
+          logEvent('Pyodide preload failed: ' + e.message, 'err');
+        });
+
+        // Auto-create a first session only if none were restored.
+        if (!restored) createSession();
+      } catch (e) {
+        $('status-badge').textContent = 'failed';
+        $('status-badge').className = 'badge err';
+        logEvent(`init failed: ${e.message || e}`, 'err');
+      }
+    }
+
+    main();
+  </script>
+</body>
+</html>
